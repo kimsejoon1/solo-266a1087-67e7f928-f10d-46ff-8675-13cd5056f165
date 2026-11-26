@@ -1,0 +1,19 @@
+services:
+  backup-store:
+    build: .
+    image: backup-store:latest
+    container_name: backup-store
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 仓容量上限（字节），按不同块的总字节数计
+      BACKUP_CAPACITY_BYTES: "10737418240"
+      # 定长切块大小（字节），默认 1 MiB
+      BACKUP_CHUNK_SIZE: "1048576"
+      BACKUP_DATA_DIR: "/data"
+    volumes:
+      - backup-data:/data
+
+volumes:
+  backup-data:
