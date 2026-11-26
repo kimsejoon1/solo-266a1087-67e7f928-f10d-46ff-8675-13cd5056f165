@@ -6,12 +6,19 @@ Design summary
   a sharded directory keyed by its SHA-256 digest, so identical chunks are
   written and counted exactly once (deduplication within and across backups).
 * Capacity is measured by the total byte size of *distinct* blocks held.
-* When a new backup does not fit, whole backups are evicted in FIFO order
-  (oldest first), stopping as soon as enough distinct bytes can be released.
-  Admittance never waits for in-flight restores.
+* Admission projects the exact post-commit occupancy: the distinct blocks
+  of the new backup plus the backups that would stay in the vault, plus
+  every block still pinned by an in-flight restore or upload.  Whole
+  backups are evicted in FIFO order (oldest first), stopping as soon as
+  that projection fits.  Admittance never waits for in-flight restores.
 * Blocks pinned by an in-flight restore survive eviction: they remain on
   disk and keep counting against capacity until every restore using them
   finishes, even when no backup references them any more ("orphan" blocks).
+* A streaming upload claims every block it reuses from the vault (a pin
+  taken while the chunk is ingested), so a concurrent commit may evict the
+  backup that provided the block but can never recycle the block itself
+  before the upload commits.  Slow uploads therefore never block other
+  uploads, yet every committed backup stays fully downloadable.
 * A JSON manifest (atomically replaced, with a backup copy) is the source of
   truth on restart; block files are reconciled against it at startup.
 """
@@ -98,13 +105,18 @@ class BackupStore:
         self.manifest_tmp_path = os.path.join(self.data_dir, MANIFEST_TMP)
         self.manifest_bak_path = os.path.join(self.data_dir, MANIFEST_BAK)
 
-        # Serialises uploads/eviction and protects all mutable state below.
+        # Serialises commits/eviction and protects all mutable state below.
+        # It is never held while a request body is streaming in, so a slow
+        # upload cannot block other uploads from committing.
         self._lock = anyio.Lock()
 
         self._block_refs: dict[str, int] = {}       # digest -> size
         self._backups: dict[str, BackupRecord] = {}
         self._order: list[str] = []                  # FIFO, oldest first
-        self._pins: dict[str, int] = {}              # digest -> restore count
+        # digest -> pin count.  Pins come from in-flight restores and from
+        # in-flight uploads reusing a vault block; a pinned block is never
+        # deleted and keeps counting against capacity.
+        self._pins: dict[str, int] = {}
         # digest -> size for blocks kept on disk only by in-flight restores.
         self._orphan_bytes: dict[str, int] = {}
         self._seq = 0
@@ -243,6 +255,7 @@ class BackupStore:
         ordered: list[tuple[str, int]] = []
         seen: set[str] = set()
         staged: set[str] = set()
+        claimed: set[str] = set()
         total_size = 0
         whole = hashlib.sha256()
         buf = bytearray()
@@ -251,9 +264,20 @@ class BackupStore:
         async def handle(chunk: bytes) -> None:
             digest = hashlib.sha256(chunk).hexdigest()
             ordered.append((digest, len(chunk)))
-            if digest in seen or self._has_block(digest):
+            if digest in seen:
                 return
             seen.add(digest)
+            async with self._lock:
+                if self._has_block(digest):
+                    # The block is still in the vault: reuse it directly
+                    # instead of staging a duplicate copy, and pin it so a
+                    # concurrent commit cannot recycle it before this
+                    # upload commits.  The check and the pin are atomic
+                    # with respect to eviction (same lock).
+                    self._pins[digest] = self._pins.get(digest, 0) + 1
+                    claimed.add(digest)
+                    return
+            # Not in the vault: stage a private copy for this upload.
             path = self._staging_path(upload_id, digest)
             await anyio.to_thread.run_sync(self._write_staging, path, chunk)
             staged.add(digest)
@@ -273,6 +297,7 @@ class BackupStore:
             # An empty upload produces no blocks and needs no staging files.
         except Exception:
             await self._discard_staging(upload_id, staged)
+            await self._release_claims(claimed)
             raise
 
         try:
@@ -290,6 +315,11 @@ class BackupStore:
         except Exception as exc:
             await self._discard_staging(upload_id, staged)
             raise StorageSaveError(str(exc)) from exc
+        finally:
+            # On success the claimed blocks are referenced by the new
+            # backup; on failure any orphans kept alive only by this
+            # upload are released here.
+            await self._release_claims(claimed)
         return result
 
     @staticmethod
@@ -321,8 +351,10 @@ class BackupStore:
         staged: set[str],
     ) -> dict:
         async with self._lock:
+            # Plan first: on 507 nothing has been mutated and every
+            # pre-commit backup stays in the vault.
+            to_evict = self._plan_eviction(ordered)
             new_needed = self._distinct_new_bytes(ordered)
-            to_evict = self._plan_eviction(ordered, new_needed)
 
             # 1. Move staged blocks into their final sharded locations.
             await anyio.to_thread.run_sync(self._place_staged, upload_id, staged)
@@ -441,44 +473,60 @@ class BackupStore:
             total += size
         return total
 
-    def _plan_eviction(
-        self, ordered: list[tuple[str, int]], new_needed: int
-    ) -> list[str]:
-        """Return the FIFO prefix of backups that must be evicted."""
-        if self.used_bytes + new_needed <= self.capacity_bytes:
-            return []
+    def _plan_eviction(self, ordered: list[tuple[str, int]]) -> list[str]:
+        """Return the FIFO prefix of backups that must be evicted.
 
-        to_evict: list[str] = []
+        The projected post-commit occupancy is computed exactly: the
+        distinct blocks of the surviving backups plus the new backup, plus
+        every pinned block outside that set (in-flight restores/uploads
+        keep such blocks on disk as orphans, so they still occupy space).
+        Blocks the new backup shares with an evicted backup are therefore
+        *not* treated as releasable.  Raises InsufficientCapacityError when
+        even evicting every stored backup cannot make the projection fit.
+        """
+        sizes: dict[str, int] = {}
+        refs: dict[str, int] = {}
         for backup_id in self._order:
-            to_evict.append(backup_id)
-            if self._eviction_prefix_fits(to_evict, new_needed):
-                return to_evict
+            for digest, size in self._backups[backup_id].blocks:
+                refs[digest] = refs.get(digest, 0) + 1
+                sizes.setdefault(digest, size)
+        new_digests: set[str] = set()
+        for digest, size in ordered:
+            new_digests.add(digest)
+            sizes.setdefault(digest, size)
 
-        raise InsufficientCapacityError(
-            f"backup requires {new_needed} new distinct byte(s); capacity "
-            f"{self.capacity_bytes} byte(s) cannot be satisfied even after "
-            "evicting every stored backup"
+        live = {d for d, count in refs.items() if count > 0} | new_digests
+        live_total = sum(sizes[d] for d in live)
+        # Pinned blocks outside the live set are exactly the current orphan
+        # blocks: they stay on disk and keep counting after the commit.
+        pinned_extra = sum(
+            self._orphan_bytes[d]
+            for d, count in self._pins.items()
+            if count > 0 and d not in live
         )
 
-    def _eviction_prefix_fits(self, evicted: list[str], new_needed: int) -> bool:
-        evicted_set = set(evicted)
-        evicted_hashes: set[str] = set()
-        live_hashes: set[str] = set()
-        for backup_id in self._order:
-            target = evicted_hashes if backup_id in evicted_set else live_hashes
-            for digest, _ in self._backups[backup_id].blocks:
-                target.add(digest)
+        if live_total + pinned_extra <= self.capacity_bytes:
+            return []
 
-        releasable = 0
-        for digest in evicted_hashes - live_hashes:
-            # Pinned blocks stay on disk and keep costing whether they are
-            # still referenced by a backup or already accounted as orphans.
-            if self._pins.get(digest, 0) > 0:
-                continue
-            # An unpinned hash must resolve to a live block reference; orphan
-            # entries are always pinned, so they are excluded above.
-            releasable += self._block_refs[digest]
-        return self.used_bytes - releasable + new_needed <= self.capacity_bytes
+        evicted: list[str] = []
+        for backup_id in self._order:
+            evicted.append(backup_id)
+            for digest, _size in self._backups[backup_id].blocks:
+                refs[digest] -= 1
+                if refs[digest] == 0 and digest not in new_digests:
+                    live_total -= sizes[digest]
+                    if self._pins.get(digest, 0) > 0:
+                        # No surviving backup references it, but a pin keeps
+                        # the block on disk: it becomes a counted orphan.
+                        pinned_extra += sizes[digest]
+            if live_total + pinned_extra <= self.capacity_bytes:
+                return evicted
+
+        raise InsufficientCapacityError(
+            f"projected post-commit usage exceeds capacity "
+            f"{self.capacity_bytes} byte(s) even after evicting every "
+            "stored backup"
+        )
 
     def _place_staged(self, upload_id: str, staged: set[str]) -> None:
         for digest in staged:
@@ -495,6 +543,30 @@ class BackupStore:
                 os.unlink(self.block_path(digest))
             except FileNotFoundError:
                 pass
+
+    async def _release_claims(self, digests: set[str]) -> None:
+        """Drop the pins an in-flight upload took on reused vault blocks."""
+        if not digests:
+            return
+        async with self._lock:
+            expired = self._unpin_locked(digests)
+            if expired:
+                await anyio.to_thread.run_sync(self._delete_blocks, expired)
+
+    def _unpin_locked(self, digests) -> list[str]:
+        """Decrement pins; drop and return orphan digests whose last pin
+        vanished.  Caller must hold ``self._lock``."""
+        expired: list[str] = []
+        for digest in digests:
+            count = self._pins.get(digest, 0) - 1
+            if count <= 0:
+                self._pins.pop(digest, None)
+            else:
+                self._pins[digest] = count
+            if digest not in self._pins and digest in self._orphan_bytes:
+                self._orphan_bytes.pop(digest, None)
+                expired.append(digest)
+        return expired
 
     # ---------------------------------------------------------------- restore
     async def open_restore(self, backup_id: str) -> tuple[BackupRecord, set[str]]:
@@ -520,18 +592,6 @@ class BackupStore:
     async def close_restore(self, pinned: set[str]) -> None:
         async with self._lock:
             self._active_restores = max(0, self._active_restores - 1)
-            expired: list[str] = []
-            for digest in pinned:
-                count = self._pins.get(digest, 0) - 1
-                if count <= 0:
-                    self._pins.pop(digest, None)
-                else:
-                    self._pins[digest] = count
-                if digest not in self._pins and digest in self._orphan_bytes:
-                    expired.append(digest)
-            for digest in expired:
-                self._orphan_bytes.pop(digest, None)
-                try:
-                    os.unlink(self.block_path(digest))
-                except FileNotFoundError:
-                    pass
+            expired = self._unpin_locked(pinned)
+            if expired:
+                await anyio.to_thread.run_sync(self._delete_blocks, expired)
